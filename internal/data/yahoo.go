@@ -9,10 +9,15 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jkerketta/stocktui/internal/models"
 )
+
+// maxConcurrentFetches caps how many symbol requests run at once, so a large
+// portfolio fans out without hammering Yahoo with a request burst.
+const maxConcurrentFetches = 5
 
 type Yahoo struct{}
 
@@ -23,21 +28,42 @@ func NewYahoo() *Yahoo {
 func (y *Yahoo) Name() string { return "Yahoo Finance" }
 
 func (y *Yahoo) GetQuotes(symbols []string) ([]models.Quote, error) {
+	if len(symbols) == 0 {
+		return nil, nil
+	}
+
 	now := time.Now()
 	quotes := make([]models.Quote, 0, len(symbols))
-	var firstErr error
+	var (
+		mu       sync.Mutex
+		firstErr error
+	)
 
+	sem := make(chan struct{}, maxConcurrentFetches)
+	var wg sync.WaitGroup
 	for _, symbol := range symbols {
-		q, err := y.fetchQuoteFromChart(symbol)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
+		wg.Add(1)
+		go func(symbol string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			q, err := y.fetchQuoteFromChart(symbol)
+			if err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+				return
 			}
-			continue
-		}
-		q.LastUpdated = now
-		quotes = append(quotes, q)
+			q.LastUpdated = now
+			mu.Lock()
+			quotes = append(quotes, q)
+			mu.Unlock()
+		}(symbol)
 	}
+	wg.Wait()
 
 	if len(quotes) == 0 && firstErr != nil {
 		return nil, firstErr
@@ -298,27 +324,48 @@ func (y *Yahoo) FetchNews(symbol string, count int) ([]models.NewsItem, error) {
 	return items, nil
 }
 
-// FetchAllNews fetches news for multiple symbols with deduplication.
+// FetchAllNews fetches news for multiple symbols in parallel with
+// deduplication.
 func (y *Yahoo) FetchAllNews(symbols []string) ([]models.NewsItem, error) {
-	var all []models.NewsItem
-	seen := make(map[string]bool)
-
-	for _, sym := range symbols {
-		items, err := y.FetchNews(sym, 5)
-		if err != nil {
-			continue
-		}
-		for _, item := range items {
-			key := item.URL
-			if key == "" {
-				key = strings.ToLower(item.Headline)
-			}
-			if !seen[key] {
-				seen[key] = true
-				all = append(all, item)
-			}
-		}
+	if len(symbols) == 0 {
+		return nil, nil
 	}
+
+	var (
+		mu   sync.Mutex
+		all  []models.NewsItem
+		seen = make(map[string]bool)
+	)
+
+	sem := make(chan struct{}, maxConcurrentFetches)
+	var wg sync.WaitGroup
+	for _, sym := range symbols {
+		wg.Add(1)
+		go func(sym string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			items, err := y.FetchNews(sym, 5)
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			for _, item := range items {
+				key := item.URL
+				if key == "" {
+					key = strings.ToLower(item.Headline)
+				}
+				if !seen[key] {
+					seen[key] = true
+					all = append(all, item)
+				}
+			}
+			mu.Unlock()
+		}(sym)
+	}
+	wg.Wait()
+
 	return all, nil
 }
 
