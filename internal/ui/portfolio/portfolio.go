@@ -2,11 +2,13 @@ package portfolio
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -47,6 +49,11 @@ type Model struct {
 	// SaveErr surfaces failed writes in the UI.
 	LoadErr error
 	SaveErr error
+
+	// rateLimited is set when a Yahoo 429 surfaces; the UI shows it and
+	// quotes are retried automatically after rateLimitRetry.
+	rateLimited    bool
+	rateLimitRetry time.Duration
 
 	quotes        map[string]models.Quote
 	quotesLoading bool
@@ -124,7 +131,7 @@ func (m Model) RefreshMarketData() (Model, tea.Cmd) {
 // Returns handled=false for unrelated messages so the caller can keep routing.
 func (m Model) HandleAsyncMsg(msg tea.Msg) (Model, tea.Cmd, bool) {
 	switch msg.(type) {
-	case quotesMsg, newsMsg, historyMsg, tickerNewsMsg, marketQuotesMsg:
+	case quotesMsg, newsMsg, historyMsg, tickerNewsMsg, marketQuotesMsg, rateLimitRetryMsg:
 		m, cmd := m.Update(msg)
 		return m, cmd, true
 	default:
@@ -167,6 +174,19 @@ type historyMsg struct {
 	gen    uint64
 	data   []models.Candle
 	err    error
+}
+
+// rateLimitRetryMsg fires after a 429 backoff delay to re-fetch quotes.
+type rateLimitRetryMsg struct{}
+
+// rateLimitOf reports the retry-after duration when err is a Yahoo
+// rate-limit response.
+func rateLimitOf(err error) (time.Duration, bool) {
+	var rl *data.RateLimitError
+	if err != nil && errors.As(err, &rl) {
+		return rl.RetryAfter, true
+	}
+	return 0, false
 }
 
 func (m Model) fetchQuotes() tea.Cmd {
@@ -252,7 +272,14 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 
 	case quotesMsg:
 		m.quotesLoading = false
-		if msg.err == nil {
+		if msg.err != nil {
+			if retry, ok := rateLimitOf(msg.err); ok {
+				m.rateLimited = true
+				m.rateLimitRetry = retry
+				return m, tea.Tick(retry, func(time.Time) tea.Msg { return rateLimitRetryMsg{} })
+			}
+		} else {
+			m.rateLimited = false
 			for _, q := range msg.quotes {
 				m.quotes[q.Symbol] = q
 			}
@@ -260,7 +287,12 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		return m, nil
 
 	case marketQuotesMsg:
-		if msg.err == nil {
+		if msg.err != nil {
+			if retry, ok := rateLimitOf(msg.err); ok {
+				m.rateLimited = true
+				m.rateLimitRetry = retry
+			}
+		} else {
 			for _, q := range msg.quotes {
 				m.marketQuotes[q.Symbol] = q
 			}
@@ -270,6 +302,10 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	case newsMsg:
 		m.newsLoading = false
 		if msg.err != nil {
+			if retry, ok := rateLimitOf(msg.err); ok {
+				m.rateLimited = true
+				m.rateLimitRetry = retry
+			}
 			m.newsErr = msg.err.Error()
 		} else {
 			m.news = msg.news
@@ -283,6 +319,10 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	case tickerNewsMsg:
 		m.tickerNewsLoading = false
 		if msg.err != nil {
+			if retry, ok := rateLimitOf(msg.err); ok {
+				m.rateLimited = true
+				m.rateLimitRetry = retry
+			}
 			m.tickerNewsErr = msg.err.Error()
 		} else {
 			m.tickerNews = msg.news
@@ -299,12 +339,20 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		// against a newer fetch of the same symbol+range.
 		if m.mode == modeChart && msg.symbol == m.chartSymbol && msg.tr == m.chartRange && msg.gen == m.chartGen {
 			if msg.err != nil {
-				m.Chart.SetError(msg.err)
+				if retry, ok := rateLimitOf(msg.err); ok {
+					m.Chart.SetStale(retry)
+				} else {
+					m.Chart.SetError(msg.err)
+				}
 			} else {
 				m.Chart.SetData(msg.symbol, msg.tr, msg.data)
 			}
 		}
 		return m, nil
+
+	case rateLimitRetryMsg:
+		m.rateLimited = false
+		return m, m.fetchQuotes()
 	}
 
 	// Anything else (e.g. text-input cursor blink ticks) goes to whichever
@@ -704,10 +752,17 @@ func (m Model) mainView() string {
 	footer := lipgloss.NewStyle().Foreground(theme.ColorMuted).
 		Render("  a add  d remove  ↵ chart  n news  ? help  r refresh  ↑↓ select  ← → news  Esc back")
 
+	var alerts []string
 	if m.SaveErr != nil {
-		warn := lipgloss.NewStyle().Foreground(theme.ColorRed).Bold(true).
-			Render("⚠ Could not save " + data.PortfolioPath + ": " + m.SaveErr.Error())
-		return lipgloss.JoinVertical(lipgloss.Left, body, "", warn, footer)
+		alerts = append(alerts, lipgloss.NewStyle().Foreground(theme.ColorRed).Bold(true).
+			Render("⚠ Could not save "+data.PortfolioPath+": "+m.SaveErr.Error()))
+	}
+	if m.rateLimited {
+		alerts = append(alerts, lipgloss.NewStyle().Foreground(theme.ColorWarning).Bold(true).
+			Render(fmt.Sprintf("⚠ Yahoo Finance rate limit — quotes retry in %s", m.rateLimitRetry.Round(time.Second))))
+	}
+	if len(alerts) > 0 {
+		body = lipgloss.JoinVertical(lipgloss.Left, body, "", lipgloss.JoinVertical(lipgloss.Left, alerts...))
 	}
 
 	return lipgloss.JoinVertical(lipgloss.Left, body, footer)
