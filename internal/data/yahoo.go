@@ -121,6 +121,12 @@ func (y *Yahoo) fetchQuoteFromChart(symbol string) (models.Quote, error) {
 }
 
 func (y *Yahoo) GetHistory(symbol string, tr models.TimeRange) ([]models.Candle, error) {
+	return y.GetHistoryCtx(context.Background(), symbol, tr)
+}
+
+// GetHistoryCtx is GetHistory with an externally cancellable context, so
+// callers can abort in-flight history fetches when the selection changes.
+func (y *Yahoo) GetHistoryCtx(ctx context.Context, symbol string, tr models.TimeRange) ([]models.Candle, error) {
 	var interval, rangeVal string
 	switch tr {
 	case models.Range1H:
@@ -148,7 +154,7 @@ func (y *Yahoo) GetHistory(symbol string, tr models.TimeRange) ([]models.Candle,
 
 	fullURL := baseURL + "?" + params.Encode()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
 	body, err := fetch(ctx, fullURL, nil)

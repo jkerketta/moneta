@@ -102,6 +102,7 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// visible instead of being silently discarded.
 				return m, nil
 			}
+			m.portfolio.CancelFetches()
 			m.screen = screenHome
 			return m, nil
 		}

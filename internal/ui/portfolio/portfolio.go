@@ -1,6 +1,7 @@
 package portfolio
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"sort"
@@ -68,6 +69,12 @@ type Model struct {
 	chartSymbol string
 	chartRange  models.TimeRange
 
+	// cancelFetch aborts the in-flight history request, and chartGen tags
+	// each request so a slow response can never overwrite a newer
+	// selection: historyMsg is dropped unless its gen matches chartGen.
+	cancelFetch func()
+	chartGen    uint64
+
 	Width  int
 	Height int
 }
@@ -94,10 +101,19 @@ func (m Model) Init() tea.Cmd {
 	return cmd
 }
 
+// CancelFetches aborts any in-flight history request. Safe to call when
+// closing the chart overlay, refreshing, or leaving the portfolio screen.
+func (m Model) CancelFetches() {
+	if m.cancelFetch != nil {
+		m.cancelFetch()
+	}
+}
+
 // RefreshMarketData kicks off live quotes for holdings + market data for the
 // side panel. Safe to call at app startup and again when entering the
 // portfolio screen.
 func (m Model) RefreshMarketData() (Model, tea.Cmd) {
+	m.CancelFetches()
 	m.quotesLoading = len(m.Holdings) > 0
 	m.newsLoading = true
 	return m, tea.Batch(m.fetchQuotes(), m.fetchNews(), m.fetchMarketQuotes(), m.fetchScrapeMarketChanges())
@@ -152,6 +168,7 @@ type tickerNewsMsg struct {
 type historyMsg struct {
 	symbol string
 	tr     models.TimeRange
+	gen    uint64
 	data   []models.Candle
 	err    error
 }
@@ -206,11 +223,22 @@ func (m Model) fetchTickerNews(symbol string) tea.Cmd {
 	}
 }
 
-func (m Model) fetchHistory(symbol string, tr models.TimeRange) tea.Cmd {
+// startHistoryFetch cancels any in-flight history request, bumps the
+// generation tag, and issues a new one for the current symbol/range.
+func (m Model) startHistoryFetch(ctx context.Context) (Model, tea.Cmd) {
+	m.CancelFetches()
+	m.chartGen++
+	ctx, cancel := context.WithCancel(ctx)
+	m.cancelFetch = cancel
+	m.Chart.SetLoading(true)
+	return m, m.fetchHistory(ctx, m.chartSymbol, m.chartRange, m.chartGen)
+}
+
+func (m Model) fetchHistory(ctx context.Context, symbol string, tr models.TimeRange, gen uint64) tea.Cmd {
 	provider := m.provider
 	return func() tea.Msg {
-		candles, err := provider.GetHistory(symbol, tr)
-		return historyMsg{symbol: symbol, tr: tr, data: candles, err: err}
+		candles, err := provider.GetHistoryCtx(ctx, symbol, tr)
+		return historyMsg{symbol: symbol, tr: tr, gen: gen, data: candles, err: err}
 	}
 }
 
@@ -292,7 +320,11 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		return m, nil
 
 	case historyMsg:
-		if m.mode == modeChart && msg.symbol == m.chartSymbol {
+		// Drop responses that no longer match the current selection:
+		// the symbol/range guard rejects results for a different request,
+		// and the generation tag rejects slow responses that lost a race
+		// against a newer fetch of the same symbol+range.
+		if m.mode == modeChart && msg.symbol == m.chartSymbol && msg.tr == m.chartRange && msg.gen == m.chartGen {
 			if msg.err != nil {
 				m.Chart.SetError(msg.err)
 			} else {
@@ -362,8 +394,7 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (Model, tea.Cmd) {
 		m.mode = modeChart
 		m.chartSymbol = sym
 		m.chartRange = models.Range24H
-		m.Chart.SetLoading(true)
-		return m, m.fetchHistory(sym, m.chartRange)
+		return m.startHistoryFetch(context.Background())
 
 	case "?":
 		m.mode = modeHelp
@@ -432,6 +463,7 @@ func (m Model) updateRemoveConfirm(msg tea.KeyMsg) (Model, tea.Cmd) {
 func (m Model) updateChartOverlay(msg tea.KeyMsg) (Model, tea.Cmd) {
 	switch msg.String() {
 	case "escape", "esc", "enter", "q":
+		m.CancelFetches()
 		m.mode = modeBrowse
 		return m, nil
 	case "tab":
@@ -448,8 +480,7 @@ func (m Model) updateChartOverlay(msg tea.KeyMsg) (Model, tea.Cmd) {
 	default:
 		return m, nil
 	}
-	m.Chart.SetLoading(true)
-	return m, m.fetchHistory(m.chartSymbol, m.chartRange)
+	return m.startHistoryFetch(context.Background())
 }
 
 func (m Model) updateNewsDetail(msg tea.KeyMsg) (Model, tea.Cmd) {
