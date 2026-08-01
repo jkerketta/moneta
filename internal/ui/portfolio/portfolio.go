@@ -41,6 +41,12 @@ type Model struct {
 	mode        mode
 	selectedIdx int
 
+	// LoadErr is set when portfolio.yaml fails to parse; while set, saves
+	// are refused so the file is never overwritten with an empty portfolio.
+	// SaveErr surfaces failed writes in the UI.
+	LoadErr error
+	SaveErr error
+
 	quotes        map[string]models.Quote
 	quotesLoading bool
 
@@ -73,7 +79,6 @@ func New() Model {
 		quotes:       make(map[string]models.Quote),
 		marketQuotes: make(map[string]models.Quote),
 		chartRange:   models.Range24H,
-
 	}
 }
 
@@ -477,7 +482,7 @@ func (m Model) updateHelp(msg tea.KeyMsg) (Model, tea.Cmd) {
 
 func (m Model) helpView() string {
 	type entry struct {
-		key string
+		key    string
 		action string
 	}
 	entries := []entry{
@@ -515,9 +520,19 @@ func (m Model) helpView() string {
 		lipgloss.WithWhitespaceForeground(theme.ColorBg))
 }
 
+// savePortfolio persists holdings, refusing to write over a file that
+// failed to parse and storing write errors for the UI to surface.
 func (m *Model) savePortfolio() {
+	if m.LoadErr != nil {
+		m.SaveErr = fmt.Errorf("not saving: %s could not be parsed", data.PortfolioPath)
+		return
+	}
 	p := &models.Portfolio{Holdings: m.Holdings}
-	data.SavePortfolio(data.PortfolioPath, p)
+	if err := data.SavePortfolio(data.PortfolioPath, p); err != nil {
+		m.SaveErr = err
+		return
+	}
+	m.SaveErr = nil
 }
 
 // positionRow is one holding's derived, display-ready metrics.
@@ -644,6 +659,10 @@ func (m Model) View() string {
 }
 
 func (m Model) mainView() string {
+	if m.LoadErr != nil {
+		return m.loadErrorView(m.LoadErr)
+	}
+
 	if len(m.Holdings) == 0 {
 		empty := lipgloss.JoinVertical(lipgloss.Center,
 			lipgloss.NewStyle().Foreground(theme.ColorMuted).Render("No holdings yet."),
@@ -681,7 +700,27 @@ func (m Model) mainView() string {
 	footer := lipgloss.NewStyle().Foreground(theme.ColorMuted).
 		Render("  a add  d remove  ↵ chart  n news  ? help  r refresh  ↑↓ select  ← → news  Esc back")
 
+	if m.SaveErr != nil {
+		warn := lipgloss.NewStyle().Foreground(theme.ColorRed).Bold(true).
+			Render("⚠ Could not save " + data.PortfolioPath + ": " + m.SaveErr.Error())
+		return lipgloss.JoinVertical(lipgloss.Left, body, "", warn, footer)
+	}
+
 	return lipgloss.JoinVertical(lipgloss.Left, body, footer)
+}
+
+// loadErrorView renders a failed portfolio load instead of silently showing
+// an empty portfolio.
+func (m Model) loadErrorView(err error) string {
+	content := lipgloss.JoinVertical(lipgloss.Center,
+		lipgloss.NewStyle().Foreground(theme.ColorRed).Bold(true).Render("Could not read "+data.PortfolioPath),
+		"",
+		lipgloss.NewStyle().Foreground(theme.ColorText).Render(err.Error()),
+		"",
+		lipgloss.NewStyle().Foreground(theme.ColorMuted).Render("Fix the file and restart to manage your portfolio"),
+	)
+	return lipgloss.Place(m.Width, m.Height, lipgloss.Center, lipgloss.Center, content,
+		lipgloss.WithWhitespaceForeground(theme.ColorBg))
 }
 
 func (m Model) leftPaneView(rows []positionRow, totalValue float64, width, height int) string {

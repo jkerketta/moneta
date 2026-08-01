@@ -66,11 +66,11 @@ func (y *Yahoo) fetchQuoteFromChart(symbol string) (models.Quote, error) {
 		Chart struct {
 			Result []struct {
 				Meta struct {
-					Symbol                   string   `json:"symbol"`
-					RegularMarketPrice       float64  `json:"regularMarketPrice"`
-					RegularMarketChangePct   *float64 `json:"regularMarketChangePercent"`
-					ChartPreviousClose       float64  `json:"chartPreviousClose"`
-					PreviousClose            float64  `json:"previousClose"`
+					Symbol                 string   `json:"symbol"`
+					RegularMarketPrice     float64  `json:"regularMarketPrice"`
+					RegularMarketChangePct *float64 `json:"regularMarketChangePercent"`
+					ChartPreviousClose     float64  `json:"chartPreviousClose"`
+					PreviousClose          float64  `json:"previousClose"`
 				} `json:"meta"`
 			} `json:"result"`
 			Error *struct {
@@ -266,11 +266,11 @@ func (y *Yahoo) FetchNews(symbol string, count int) ([]models.NewsItem, error) {
 
 	var resp struct {
 		News []struct {
-			Title              string `json:"title"`
-			Link               string `json:"link"`
-			Publisher          string `json:"publisher"`
+			Title               string `json:"title"`
+			Link                string `json:"link"`
+			Publisher           string `json:"publisher"`
 			ProviderPublishTime int64  `json:"providerPublishTime"`
-			Summary            string `json:"summary"`
+			Summary             string `json:"summary"`
 		} `json:"news"`
 	}
 

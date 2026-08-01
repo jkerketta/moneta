@@ -1,6 +1,8 @@
 package app
 
 import (
+	"fmt"
+
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/jkerketta/stocktui/internal/data"
 	"github.com/jkerketta/stocktui/internal/models"
@@ -95,6 +97,11 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.portfolio, cmd = m.portfolio.Update(msg)
 		if km, ok := msg.(tea.KeyMsg); ok && (km.String() == "escape" || km.String() == "esc") && !wasInForm {
 			m.savePortfolio()
+			if m.portfolio.SaveErr != nil {
+				// Stay on the portfolio screen so the failed save is
+				// visible instead of being silently discarded.
+				return m, nil
+			}
 			m.screen = screenHome
 			return m, nil
 		}
@@ -113,17 +120,34 @@ func (m *AppModel) View() string {
 	}
 }
 
+// loadPortfolio reads the portfolio file into the portfolio model. Parse
+// errors are surfaced on the model (the portfolio screen renders them)
+// instead of being swallowed into a silent empty portfolio.
 func (m *AppModel) loadPortfolio() {
 	p, err := data.LoadPortfolio(data.PortfolioPath)
 	if err != nil {
+		m.portfolio.LoadErr = fmt.Errorf("%s: %w", data.PortfolioPath, err)
+		m.portfolio.Holdings = nil
 		return
 	}
+	m.portfolio.LoadErr = nil
 	m.portfolio.Holdings = p.Holdings
 }
 
+// savePortfolio persists the portfolio. It refuses to write over a file
+// whose contents failed to parse, and surfaces write failures on the model
+// instead of discarding them.
 func (m *AppModel) savePortfolio() {
+	if m.portfolio.LoadErr != nil {
+		m.portfolio.SaveErr = fmt.Errorf("not saving: %s could not be parsed", data.PortfolioPath)
+		return
+	}
 	p := &models.Portfolio{Holdings: m.portfolio.Holdings}
-	data.SavePortfolio(data.PortfolioPath, p)
+	if err := data.SavePortfolio(data.PortfolioPath, p); err != nil {
+		m.portfolio.SaveErr = err
+		return
+	}
+	m.portfolio.SaveErr = nil
 }
 
 func (m *AppModel) Close() {}
