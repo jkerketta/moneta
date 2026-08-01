@@ -69,8 +69,8 @@ themes -- each with its own accent color and decorative icon set.
 | `↑` | Move up |
 | `↵` | Open chart |
 | `n` | Ticker news detail |
-| `a` | Add position |
-| `d` | Remove position |
+| `a` | Add position (adds to an existing holding and re-averages the cost) |
+| `d` | Sell position (enter share count, or leave blank to sell all) |
 | `r` | Refresh data |
 | `?` | Help overlay |
 | `←` / `→` | Browse market news pages |
@@ -97,6 +97,11 @@ holdings:
 
 Or press `a` in the app to add positions interactively -- the file is updated on
 every change.
+
+Adding a ticker you already hold merges into that position and recalculates the
+weighted average cost; duplicate symbols in the file are merged the same way on
+load. Press `d` on a holding to sell a subset of shares (average cost is kept),
+or leave the share count blank to sell the whole position.
 
 ## Data Source
 

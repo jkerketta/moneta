@@ -4,15 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jkerketta/stocktui/internal/models"
 )
+
+// maxConcurrentFetches caps how many symbol requests run at once, so a large
+// portfolio fans out without hammering Yahoo with a request burst.
+const maxConcurrentFetches = 5
 
 type Yahoo struct{}
 
@@ -23,21 +25,42 @@ func NewYahoo() *Yahoo {
 func (y *Yahoo) Name() string { return "Yahoo Finance" }
 
 func (y *Yahoo) GetQuotes(symbols []string) ([]models.Quote, error) {
+	if len(symbols) == 0 {
+		return nil, nil
+	}
+
 	now := time.Now()
 	quotes := make([]models.Quote, 0, len(symbols))
-	var firstErr error
+	var (
+		mu       sync.Mutex
+		firstErr error
+	)
 
+	sem := make(chan struct{}, maxConcurrentFetches)
+	var wg sync.WaitGroup
 	for _, symbol := range symbols {
-		q, err := y.fetchQuoteFromChart(symbol)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
+		wg.Add(1)
+		go func(symbol string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			q, err := y.fetchQuoteFromChart(symbol)
+			if err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+				return
 			}
-			continue
-		}
-		q.LastUpdated = now
-		quotes = append(quotes, q)
+			q.LastUpdated = now
+			mu.Lock()
+			quotes = append(quotes, q)
+			mu.Unlock()
+		}(symbol)
 	}
+	wg.Wait()
 
 	if len(quotes) == 0 && firstErr != nil {
 		return nil, firstErr
@@ -66,11 +89,11 @@ func (y *Yahoo) fetchQuoteFromChart(symbol string) (models.Quote, error) {
 		Chart struct {
 			Result []struct {
 				Meta struct {
-					Symbol                   string   `json:"symbol"`
-					RegularMarketPrice       float64  `json:"regularMarketPrice"`
-					RegularMarketChangePct   *float64 `json:"regularMarketChangePercent"`
-					ChartPreviousClose       float64  `json:"chartPreviousClose"`
-					PreviousClose            float64  `json:"previousClose"`
+					Symbol                 string   `json:"symbol"`
+					RegularMarketPrice     float64  `json:"regularMarketPrice"`
+					RegularMarketChangePct *float64 `json:"regularMarketChangePercent"`
+					ChartPreviousClose     float64  `json:"chartPreviousClose"`
+					PreviousClose          float64  `json:"previousClose"`
 				} `json:"meta"`
 			} `json:"result"`
 			Error *struct {
@@ -121,6 +144,12 @@ func (y *Yahoo) fetchQuoteFromChart(symbol string) (models.Quote, error) {
 }
 
 func (y *Yahoo) GetHistory(symbol string, tr models.TimeRange) ([]models.Candle, error) {
+	return y.GetHistoryCtx(context.Background(), symbol, tr)
+}
+
+// GetHistoryCtx is GetHistory with an externally cancellable context, so
+// callers can abort in-flight history fetches when the selection changes.
+func (y *Yahoo) GetHistoryCtx(ctx context.Context, symbol string, tr models.TimeRange) ([]models.Candle, error) {
 	var interval, rangeVal string
 	switch tr {
 	case models.Range1H:
@@ -148,7 +177,7 @@ func (y *Yahoo) GetHistory(symbol string, tr models.TimeRange) ([]models.Candle,
 
 	fullURL := baseURL + "?" + params.Encode()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
 	body, err := fetch(ctx, fullURL, nil)
@@ -266,11 +295,11 @@ func (y *Yahoo) FetchNews(symbol string, count int) ([]models.NewsItem, error) {
 
 	var resp struct {
 		News []struct {
-			Title              string `json:"title"`
-			Link               string `json:"link"`
-			Publisher          string `json:"publisher"`
+			Title               string `json:"title"`
+			Link                string `json:"link"`
+			Publisher           string `json:"publisher"`
 			ProviderPublishTime int64  `json:"providerPublishTime"`
-			Summary            string `json:"summary"`
+			Summary             string `json:"summary"`
 		} `json:"news"`
 	}
 
@@ -292,66 +321,47 @@ func (y *Yahoo) FetchNews(symbol string, count int) ([]models.NewsItem, error) {
 	return items, nil
 }
 
-// FetchAllNews fetches news for multiple symbols with deduplication.
+// FetchAllNews fetches news for multiple symbols in parallel with
+// deduplication.
 func (y *Yahoo) FetchAllNews(symbols []string) ([]models.NewsItem, error) {
-	var all []models.NewsItem
-	seen := make(map[string]bool)
+	if len(symbols) == 0 {
+		return nil, nil
+	}
 
+	var (
+		mu   sync.Mutex
+		all  []models.NewsItem
+		seen = make(map[string]bool)
+	)
+
+	sem := make(chan struct{}, maxConcurrentFetches)
+	var wg sync.WaitGroup
 	for _, sym := range symbols {
-		items, err := y.FetchNews(sym, 5)
-		if err != nil {
-			continue
-		}
-		for _, item := range items {
-			key := item.URL
-			if key == "" {
-				key = strings.ToLower(item.Headline)
+		wg.Add(1)
+		go func(sym string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			items, err := y.FetchNews(sym, 5)
+			if err != nil {
+				return
 			}
-			if !seen[key] {
-				seen[key] = true
-				all = append(all, item)
+			mu.Lock()
+			for _, item := range items {
+				key := item.URL
+				if key == "" {
+					key = strings.ToLower(item.Headline)
+				}
+				if !seen[key] {
+					seen[key] = true
+					all = append(all, item)
+				}
 			}
-		}
+			mu.Unlock()
+		}(sym)
 	}
+	wg.Wait()
+
 	return all, nil
-}
-
-// changePctRe extracts the daily change percentage from a Yahoo Finance quote
-// page header, e.g. "(+0.38%)" or "(-0.07%)".
-var changePctRe = regexp.MustCompile(`\(([+-]\d+\.\d+)%\)`)
-
-// ScrapeMarketChange fetches a Yahoo Finance quote page and extracts the daily
-// change percentage for the given symbol — exactly as shown on yahoo.com.
-func ScrapeMarketChange(symbol string) (float64, error) {
-	path := url.PathEscape(symbol)
-	u := "https://finance.yahoo.com/quote/" + path
-
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, u, nil)
-	if err != nil {
-		return 0, err
-	}
-	req.Header.Set("User-Agent", "stock-tui/1.0")
-	req.Header.Set("Accept", "text/html")
-
-	resp, err := defaultClient.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return 0, err
-	}
-
-	m := changePctRe.FindSubmatch(body)
-	if len(m) < 2 {
-		return 0, fmt.Errorf("no change percentage found for %s", symbol)
-	}
-
-	var pct float64
-	if _, err := fmt.Sscanf(string(m[1]), "%f", &pct); err != nil {
-		return 0, fmt.Errorf("parse change percentage for %s: %w", symbol, err)
-	}
-	return pct, nil
 }

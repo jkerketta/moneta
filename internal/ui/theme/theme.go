@@ -49,13 +49,13 @@ var (
 // icons for the MONETA UI. Switching themes updates the accent color used
 // throughout the app and the decorative characters around the title.
 type Theme struct {
-	Name          string
-	Accent        lipgloss.Color
-	Shades        []lipgloss.Color
-	Primary       string // main decorative icon
-	Secondary     string // lighter variant
-	AccentIcon    string // tertiary icon
-	Particle      string // background dust
+	Name       string
+	Accent     lipgloss.Color
+	Shades     []lipgloss.Color
+	Primary    string // main decorative icon
+	Secondary  string // lighter variant
+	AccentIcon string // tertiary icon
+	Particle   string // background dust
 }
 
 var Themes = []Theme{
@@ -111,8 +111,8 @@ var (
 	savedIdx   = 0
 )
 
-func CurrentIdx() int   { return currentIdx }
-func Current() *Theme   { return &Themes[currentIdx] }
+func CurrentIdx() int { return currentIdx }
+func Current() *Theme { return &Themes[currentIdx] }
 
 const themeFile = "theme.dat"
 
@@ -167,8 +167,8 @@ var (
 
 	// List item
 	ListItem = lipgloss.NewStyle().
-		PaddingLeft(1).
-		PaddingRight(1)
+			PaddingLeft(1).
+			PaddingRight(1)
 
 	PositiveChange = lipgloss.NewStyle().Foreground(ColorGreen)
 	NegativeChange = lipgloss.NewStyle().Foreground(ColorRed)

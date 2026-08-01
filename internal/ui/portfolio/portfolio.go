@@ -1,11 +1,14 @@
 package portfolio
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -20,7 +23,7 @@ type mode int
 const (
 	modeBrowse mode = iota
 	modeAdd
-	modeRemove
+	modeSell
 	modeChart
 	modeNewsDetail
 	modeHelp
@@ -41,6 +44,17 @@ type Model struct {
 	mode        mode
 	selectedIdx int
 
+	// LoadErr is set when portfolio.yaml fails to parse; while set, saves
+	// are refused so the file is never overwritten with an empty portfolio.
+	// SaveErr surfaces failed writes in the UI.
+	LoadErr error
+	SaveErr error
+
+	// rateLimited is set when a Yahoo 429 surfaces; the UI shows it and
+	// quotes are retried automatically after rateLimitRetry.
+	rateLimited    bool
+	rateLimitRetry time.Duration
+
 	quotes        map[string]models.Quote
 	quotesLoading bool
 
@@ -57,10 +71,21 @@ type Model struct {
 	tickerNewsErr     string
 	tickerNewsScroll  int
 
-	form addForm
+	form     addForm
+	sellForm sellForm
+
+	// notice is a transient status line (e.g. "Merged AAPL: 10 → 25
+	// shares") shown under the portfolio body until the next action.
+	notice string
 
 	chartSymbol string
 	chartRange  models.TimeRange
+
+	// cancelFetch aborts the in-flight history request, and chartGen tags
+	// each request so a slow response can never overwrite a newer
+	// selection: historyMsg is dropped unless its gen matches chartGen.
+	cancelFetch func()
+	chartGen    uint64
 
 	Width  int
 	Height int
@@ -73,13 +98,12 @@ func New() Model {
 		quotes:       make(map[string]models.Quote),
 		marketQuotes: make(map[string]models.Quote),
 		chartRange:   models.Range24H,
-
 	}
 }
 
 // InForm reports whether the hub is currently showing a modal/overlay
-// (add form, remove confirm, or chart), so the parent app knows not to
-// treat Esc as "navigate back to the home screen".
+// (add form, sell form, or chart), so the parent app knows not to treat Esc
+// as "navigate back to the home screen".
 func (m Model) InForm() bool {
 	return m.mode != modeBrowse
 }
@@ -89,13 +113,22 @@ func (m Model) Init() tea.Cmd {
 	return cmd
 }
 
+// CancelFetches aborts any in-flight history request. Safe to call when
+// closing the chart overlay, refreshing, or leaving the portfolio screen.
+func (m Model) CancelFetches() {
+	if m.cancelFetch != nil {
+		m.cancelFetch()
+	}
+}
+
 // RefreshMarketData kicks off live quotes for holdings + market data for the
 // side panel. Safe to call at app startup and again when entering the
 // portfolio screen.
 func (m Model) RefreshMarketData() (Model, tea.Cmd) {
+	m.CancelFetches()
 	m.quotesLoading = len(m.Holdings) > 0
 	m.newsLoading = true
-	return m, tea.Batch(m.fetchQuotes(), m.fetchNews(), m.fetchMarketQuotes(), m.fetchScrapeMarketChanges())
+	return m, tea.Batch(m.fetchQuotes(), m.fetchNews(), m.fetchMarketQuotes())
 }
 
 // HandleAsyncMsg applies quote/news/history results even when the portfolio
@@ -103,7 +136,7 @@ func (m Model) RefreshMarketData() (Model, tea.Cmd) {
 // Returns handled=false for unrelated messages so the caller can keep routing.
 func (m Model) HandleAsyncMsg(msg tea.Msg) (Model, tea.Cmd, bool) {
 	switch msg.(type) {
-	case quotesMsg, newsMsg, historyMsg, tickerNewsMsg, marketQuotesMsg, scrapeMsg:
+	case quotesMsg, newsMsg, historyMsg, tickerNewsMsg, marketQuotesMsg, rateLimitRetryMsg:
 		m, cmd := m.Update(msg)
 		return m, cmd, true
 	default:
@@ -134,10 +167,6 @@ type marketQuotesMsg struct {
 	err    error
 }
 
-type scrapeMsg struct {
-	changes map[string]float64
-}
-
 type tickerNewsMsg struct {
 	symbol string
 	news   []models.NewsItem
@@ -147,8 +176,22 @@ type tickerNewsMsg struct {
 type historyMsg struct {
 	symbol string
 	tr     models.TimeRange
+	gen    uint64
 	data   []models.Candle
 	err    error
+}
+
+// rateLimitRetryMsg fires after a 429 backoff delay to re-fetch quotes.
+type rateLimitRetryMsg struct{}
+
+// rateLimitOf reports the retry-after duration when err is a Yahoo
+// rate-limit response.
+func rateLimitOf(err error) (time.Duration, bool) {
+	var rl *data.RateLimitError
+	if err != nil && errors.As(err, &rl) {
+		return rl.RetryAfter, true
+	}
+	return 0, false
 }
 
 func (m Model) fetchQuotes() tea.Cmd {
@@ -179,20 +222,6 @@ func (m Model) fetchMarketQuotes() tea.Cmd {
 	}
 }
 
-func (m Model) fetchScrapeMarketChanges() tea.Cmd {
-	return func() tea.Msg {
-		changes := make(map[string]float64)
-		for _, sym := range marketSignals {
-			pct, err := data.ScrapeMarketChange(sym)
-			if err != nil {
-				continue
-			}
-			changes[sym] = pct
-		}
-		return scrapeMsg{changes: changes}
-	}
-}
-
 func (m Model) fetchTickerNews(symbol string) tea.Cmd {
 	provider := m.provider
 	return func() tea.Msg {
@@ -201,11 +230,22 @@ func (m Model) fetchTickerNews(symbol string) tea.Cmd {
 	}
 }
 
-func (m Model) fetchHistory(symbol string, tr models.TimeRange) tea.Cmd {
+// startHistoryFetch cancels any in-flight history request, bumps the
+// generation tag, and issues a new one for the current symbol/range.
+func (m Model) startHistoryFetch(ctx context.Context) (Model, tea.Cmd) {
+	m.CancelFetches()
+	m.chartGen++
+	ctx, cancel := context.WithCancel(ctx)
+	m.cancelFetch = cancel
+	m.Chart.SetLoading(true)
+	return m, m.fetchHistory(ctx, m.chartSymbol, m.chartRange, m.chartGen)
+}
+
+func (m Model) fetchHistory(ctx context.Context, symbol string, tr models.TimeRange, gen uint64) tea.Cmd {
 	provider := m.provider
 	return func() tea.Msg {
-		candles, err := provider.GetHistory(symbol, tr)
-		return historyMsg{symbol: symbol, tr: tr, data: candles, err: err}
+		candles, err := provider.GetHistoryCtx(ctx, symbol, tr)
+		return historyMsg{symbol: symbol, tr: tr, gen: gen, data: candles, err: err}
 	}
 }
 
@@ -223,8 +263,8 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		switch m.mode {
 		case modeAdd:
 			return m.updateAddForm(msg)
-		case modeRemove:
-			return m.updateRemoveConfirm(msg)
+		case modeSell:
+			return m.updateSellForm(msg)
 		case modeChart:
 			return m.updateChartOverlay(msg)
 		case modeNewsDetail:
@@ -237,7 +277,14 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 
 	case quotesMsg:
 		m.quotesLoading = false
-		if msg.err == nil {
+		if msg.err != nil {
+			if retry, ok := rateLimitOf(msg.err); ok {
+				m.rateLimited = true
+				m.rateLimitRetry = retry
+				return m, tea.Tick(retry, func(time.Time) tea.Msg { return rateLimitRetryMsg{} })
+			}
+		} else {
+			m.rateLimited = false
 			for _, q := range msg.quotes {
 				m.quotes[q.Symbol] = q
 			}
@@ -245,18 +292,14 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		return m, nil
 
 	case marketQuotesMsg:
-		if msg.err == nil {
+		if msg.err != nil {
+			if retry, ok := rateLimitOf(msg.err); ok {
+				m.rateLimited = true
+				m.rateLimitRetry = retry
+			}
+		} else {
 			for _, q := range msg.quotes {
 				m.marketQuotes[q.Symbol] = q
-			}
-		}
-		return m, nil
-
-	case scrapeMsg:
-		for symbol, pct := range msg.changes {
-			if q, ok := m.marketQuotes[symbol]; ok {
-				q.ChangePct = pct
-				m.marketQuotes[symbol] = q
 			}
 		}
 		return m, nil
@@ -264,6 +307,10 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	case newsMsg:
 		m.newsLoading = false
 		if msg.err != nil {
+			if retry, ok := rateLimitOf(msg.err); ok {
+				m.rateLimited = true
+				m.rateLimitRetry = retry
+			}
 			m.newsErr = msg.err.Error()
 		} else {
 			m.news = msg.news
@@ -277,6 +324,10 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	case tickerNewsMsg:
 		m.tickerNewsLoading = false
 		if msg.err != nil {
+			if retry, ok := rateLimitOf(msg.err); ok {
+				m.rateLimited = true
+				m.rateLimitRetry = retry
+			}
 			m.tickerNewsErr = msg.err.Error()
 		} else {
 			m.tickerNews = msg.news
@@ -287,14 +338,26 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		return m, nil
 
 	case historyMsg:
-		if m.mode == modeChart && msg.symbol == m.chartSymbol {
+		// Drop responses that no longer match the current selection:
+		// the symbol/range guard rejects results for a different request,
+		// and the generation tag rejects slow responses that lost a race
+		// against a newer fetch of the same symbol+range.
+		if m.mode == modeChart && msg.symbol == m.chartSymbol && msg.tr == m.chartRange && msg.gen == m.chartGen {
 			if msg.err != nil {
-				m.Chart.SetError(msg.err)
+				if retry, ok := rateLimitOf(msg.err); ok {
+					m.Chart.SetStale(retry)
+				} else {
+					m.Chart.SetError(msg.err)
+				}
 			} else {
 				m.Chart.SetData(msg.symbol, msg.tr, msg.data)
 			}
 		}
 		return m, nil
+
+	case rateLimitRetryMsg:
+		m.rateLimited = false
+		return m, m.fetchQuotes()
 	}
 
 	// Anything else (e.g. text-input cursor blink ticks) goes to whichever
@@ -315,6 +378,9 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (Model, tea.Cmd) {
 	case "escape", "esc":
 		return m, nil // parent app handles navigating back home
 
+	case "q", "ctrl+c":
+		return m, tea.Quit
+
 	case "a":
 		form, cmd := newAddForm()
 		m.mode = modeAdd
@@ -323,7 +389,10 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (Model, tea.Cmd) {
 
 	case "d":
 		if len(m.Holdings) > 0 {
-			m.mode = modeRemove
+			m.mode = modeSell
+			form, cmd := newSellForm()
+			m.sellForm = form
+			return m, cmd
 		}
 		return m, nil
 
@@ -357,8 +426,7 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (Model, tea.Cmd) {
 		m.mode = modeChart
 		m.chartSymbol = sym
 		m.chartRange = models.Range24H
-		m.Chart.SetLoading(true)
-		return m, m.fetchHistory(sym, m.chartRange)
+		return m.startHistoryFetch(context.Background())
 
 	case "?":
 		m.mode = modeHelp
@@ -394,7 +462,7 @@ func (m Model) updateAddForm(msg tea.KeyMsg) (Model, tea.Cmd) {
 	if submitted {
 		h, ok := m.form.validate()
 		if ok {
-			m.Holdings = append(m.Holdings, h)
+			m.Holdings, m.notice = mergeOrAppendHolding(m.Holdings, h)
 			m.savePortfolio()
 			m.mode = modeBrowse
 			return m.RefreshMarketData()
@@ -403,30 +471,73 @@ func (m Model) updateAddForm(msg tea.KeyMsg) (Model, tea.Cmd) {
 	return m, cmd
 }
 
-func (m Model) updateRemoveConfirm(msg tea.KeyMsg) (Model, tea.Cmd) {
-	switch msg.String() {
-	case "escape", "esc", "n":
+// mergeOrAppendHolding adds h to holdings: an existing position with the
+// same symbol is merged using a weighted average cost, otherwise h is
+// appended. It returns the notice text describing a merge (empty for a new
+// position).
+func mergeOrAppendHolding(holdings []models.Holding, h models.Holding) ([]models.Holding, string) {
+	for i := range holdings {
+		if !strings.EqualFold(strings.TrimSpace(holdings[i].Symbol), strings.TrimSpace(h.Symbol)) {
+			continue
+		}
+		old := holdings[i]
+		total := old.Shares + h.Shares
+		newAvg := (old.Shares*old.AvgPrice + h.Shares*h.AvgPrice) / total
+		holdings[i].Shares = total
+		holdings[i].AvgPrice = newAvg
+		cur := h.Currency
+		if cur == "" {
+			cur = old.Currency
+		}
+		return holdings, fmt.Sprintf("Merged %s: %.2f → %.2f shares, avg %s → %s",
+			old.Symbol, old.Shares, total, formatMoney(old.AvgPrice, cur), formatMoney(newAvg, cur))
+	}
+	return append(holdings, h), ""
+}
+
+func (m Model) updateSellForm(msg tea.KeyMsg) (Model, tea.Cmd) {
+	var cmd tea.Cmd
+	var sold float64
+	var submitted, cancelled bool
+	m.sellForm, cmd, sold, submitted, cancelled = m.sellForm.Update(msg)
+
+	if cancelled {
 		m.mode = modeBrowse
 		return m, nil
-	case "enter", "y":
+	}
+	if submitted {
 		if m.selectedIdx >= 0 && m.selectedIdx < len(m.Holdings) {
-			removed := m.Holdings[m.selectedIdx].Symbol
-			m.Holdings = append(m.Holdings[:m.selectedIdx], m.Holdings[m.selectedIdx+1:]...)
-			delete(m.quotes, removed)
-			if m.selectedIdx >= len(m.Holdings) && m.selectedIdx > 0 {
-				m.selectedIdx--
+			pos := &m.Holdings[m.selectedIdx]
+			if sold == 0 || sold >= pos.Shares {
+				removed := pos.Symbol
+				removedShares := pos.Shares
+				m.Holdings = append(m.Holdings[:m.selectedIdx], m.Holdings[m.selectedIdx+1:]...)
+				delete(m.quotes, removed)
+				if m.selectedIdx >= len(m.Holdings) && m.selectedIdx > 0 {
+					m.selectedIdx--
+				}
+				m.notice = fmt.Sprintf("Sold all %.2f %s — position removed", removedShares, removed)
+			} else {
+				cur := pos.Currency
+				if cur == "" {
+					cur = detectCurrency(pos.Symbol)
+				}
+				pos.Shares -= sold
+				m.notice = fmt.Sprintf("Sold %.2f %s — %.2f shares remain @ avg %s",
+					sold, pos.Symbol, pos.Shares, formatMoney(pos.AvgPrice, cur))
 			}
 			m.savePortfolio()
 		}
 		m.mode = modeBrowse
-		return m, nil
+		return m.RefreshMarketData()
 	}
-	return m, nil
+	return m, cmd
 }
 
 func (m Model) updateChartOverlay(msg tea.KeyMsg) (Model, tea.Cmd) {
 	switch msg.String() {
 	case "escape", "esc", "enter", "q":
+		m.CancelFetches()
 		m.mode = modeBrowse
 		return m, nil
 	case "tab":
@@ -443,8 +554,7 @@ func (m Model) updateChartOverlay(msg tea.KeyMsg) (Model, tea.Cmd) {
 	default:
 		return m, nil
 	}
-	m.Chart.SetLoading(true)
-	return m, m.fetchHistory(m.chartSymbol, m.chartRange)
+	return m.startHistoryFetch(context.Background())
 }
 
 func (m Model) updateNewsDetail(msg tea.KeyMsg) (Model, tea.Cmd) {
@@ -477,20 +587,20 @@ func (m Model) updateHelp(msg tea.KeyMsg) (Model, tea.Cmd) {
 
 func (m Model) helpView() string {
 	type entry struct {
-		key string
+		key    string
 		action string
 	}
 	entries := []entry{
 		{"↑↓ / jk", "Select holding"},
 		{"↵", "Chart (selected holding)"},
 		{"n", "News detail (selected)"},
-		{"a / d", "Add / remove position"},
+		{"a / d", "Add / sell position"},
 		{"s / S", "Cycle sort / direction"},
 		{"← →", "Browse market news"},
 		{"r", "Refresh data"},
 		{"?", "Toggle help"},
 		{"Esc", "Back / close"},
-		{"q", "Quit (from home)"},
+		{"q", "Quit"},
 	}
 
 	var rows []string
@@ -515,9 +625,19 @@ func (m Model) helpView() string {
 		lipgloss.WithWhitespaceForeground(theme.ColorBg))
 }
 
+// savePortfolio persists holdings, refusing to write over a file that
+// failed to parse and storing write errors for the UI to surface.
 func (m *Model) savePortfolio() {
+	if m.LoadErr != nil {
+		m.SaveErr = fmt.Errorf("not saving: %s could not be parsed", data.PortfolioPath)
+		return
+	}
 	p := &models.Portfolio{Holdings: m.Holdings}
-	data.SavePortfolio(data.PortfolioPath, p)
+	if err := data.SavePortfolio(data.PortfolioPath, p); err != nil {
+		m.SaveErr = err
+		return
+	}
+	m.SaveErr = nil
 }
 
 // positionRow is one holding's derived, display-ready metrics.
@@ -630,8 +750,8 @@ func (m Model) View() string {
 	switch m.mode {
 	case modeAdd:
 		return m.addFormView()
-	case modeRemove:
-		return m.removeConfirmView()
+	case modeSell:
+		return m.sellFormView()
 	case modeChart:
 		return m.chartOverlayView()
 	case modeNewsDetail:
@@ -644,6 +764,10 @@ func (m Model) View() string {
 }
 
 func (m Model) mainView() string {
+	if m.LoadErr != nil {
+		return m.loadErrorView(m.LoadErr)
+	}
+
 	if len(m.Holdings) == 0 {
 		empty := lipgloss.JoinVertical(lipgloss.Center,
 			lipgloss.NewStyle().Foreground(theme.ColorMuted).Render("No holdings yet."),
@@ -679,9 +803,39 @@ func (m Model) mainView() string {
 	}
 
 	footer := lipgloss.NewStyle().Foreground(theme.ColorMuted).
-		Render("  a add  d remove  ↵ chart  n news  ? help  r refresh  ↑↓ select  ← → news  Esc back")
+		Render("  a add  d sell  ↵ chart  n news  ? help  r refresh  ↑↓ select  ← → news  Esc back")
+
+	var alerts []string
+	if m.SaveErr != nil {
+		alerts = append(alerts, lipgloss.NewStyle().Foreground(theme.ColorRed).Bold(true).
+			Render("⚠ Could not save "+data.PortfolioPath+": "+m.SaveErr.Error()))
+	}
+	if m.rateLimited {
+		alerts = append(alerts, lipgloss.NewStyle().Foreground(theme.ColorWarning).Bold(true).
+			Render(fmt.Sprintf("⚠ Yahoo Finance rate limit — quotes retry in %s", m.rateLimitRetry.Round(time.Second))))
+	}
+	if m.notice != "" {
+		alerts = append(alerts, lipgloss.NewStyle().Foreground(theme.Current().Accent).Render(m.notice))
+	}
+	if len(alerts) > 0 {
+		body = lipgloss.JoinVertical(lipgloss.Left, body, "", lipgloss.JoinVertical(lipgloss.Left, alerts...))
+	}
 
 	return lipgloss.JoinVertical(lipgloss.Left, body, footer)
+}
+
+// loadErrorView renders a failed portfolio load instead of silently showing
+// an empty portfolio.
+func (m Model) loadErrorView(err error) string {
+	content := lipgloss.JoinVertical(lipgloss.Center,
+		lipgloss.NewStyle().Foreground(theme.ColorRed).Bold(true).Render("Could not read "+data.PortfolioPath),
+		"",
+		lipgloss.NewStyle().Foreground(theme.ColorText).Render(err.Error()),
+		"",
+		lipgloss.NewStyle().Foreground(theme.ColorMuted).Render("Fix the file and restart to manage your portfolio"),
+	)
+	return lipgloss.Place(m.Width, m.Height, lipgloss.Center, lipgloss.Center, content,
+		lipgloss.WithWhitespaceForeground(theme.ColorBg))
 }
 
 func (m Model) leftPaneView(rows []positionRow, totalValue float64, width, height int) string {
@@ -730,19 +884,39 @@ func (m Model) addFormView() string {
 		lipgloss.WithWhitespaceForeground(theme.ColorBg))
 }
 
-func (m Model) removeConfirmView() string {
-	sym := ""
+func (m Model) sellFormView() string {
+	var sym, position string
 	if m.selectedIdx >= 0 && m.selectedIdx < len(m.Holdings) {
-		sym = m.Holdings[m.selectedIdx].Symbol
+		h := m.Holdings[m.selectedIdx]
+		sym = h.Symbol
+		cur := h.Currency
+		if cur == "" {
+			cur = detectCurrency(h.Symbol)
+		}
+		position = fmt.Sprintf("Current: %.2f shares @ avg %s", h.Shares, formatMoney(h.AvgPrice, cur))
+	}
+
+	labelStyle := lipgloss.NewStyle().Foreground(theme.ColorMuted).Width(11)
+	row := func(label string, content string) string {
+		return labelStyle.Render(label) + content
 	}
 
 	content := lipgloss.JoinVertical(lipgloss.Left,
-		lipgloss.NewStyle().Foreground(theme.ColorRed).Bold(true).Render("Remove Position"),
+		lipgloss.NewStyle().Foreground(theme.ColorRed).Bold(true).Render("Sell "+sym),
 		"",
-		lipgloss.NewStyle().Foreground(theme.ColorText).Render("Remove "+sym+" from portfolio?"),
+		lipgloss.NewStyle().Foreground(theme.ColorMuted).Render(position),
 		"",
-		lipgloss.NewStyle().Foreground(theme.ColorMuted).Render("  y (yes)  n (no)  Esc cancel"),
+		row("Shares", m.sellForm.input.View()),
 	)
+
+	if m.sellForm.errMsg != "" {
+		content = lipgloss.JoinVertical(lipgloss.Left, content, "",
+			lipgloss.NewStyle().Foreground(theme.ColorRed).Render(m.sellForm.errMsg))
+	}
+
+	help := lipgloss.NewStyle().Foreground(theme.ColorMuted).
+		Render("Enter sell · blank = sell all · Esc cancel")
+	content = lipgloss.JoinVertical(lipgloss.Left, content, "", help)
 
 	box := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
