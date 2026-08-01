@@ -132,7 +132,7 @@ func (m *AppModel) loadPortfolio() {
 		return
 	}
 	m.portfolio.LoadErr = nil
-	m.portfolio.Holdings = p.Holdings
+	m.portfolio.Holdings = models.MergeHoldings(p.Holdings)
 }
 
 // savePortfolio persists the portfolio. It refuses to write over a file

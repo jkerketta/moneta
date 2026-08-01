@@ -23,7 +23,7 @@ type mode int
 const (
 	modeBrowse mode = iota
 	modeAdd
-	modeRemove
+	modeSell
 	modeChart
 	modeNewsDetail
 	modeHelp
@@ -71,7 +71,12 @@ type Model struct {
 	tickerNewsErr     string
 	tickerNewsScroll  int
 
-	form addForm
+	form     addForm
+	sellForm sellForm
+
+	// notice is a transient status line (e.g. "Merged AAPL: 10 → 25
+	// shares") shown under the portfolio body until the next action.
+	notice string
 
 	chartSymbol string
 	chartRange  models.TimeRange
@@ -97,8 +102,8 @@ func New() Model {
 }
 
 // InForm reports whether the hub is currently showing a modal/overlay
-// (add form, remove confirm, or chart), so the parent app knows not to
-// treat Esc as "navigate back to the home screen".
+// (add form, sell form, or chart), so the parent app knows not to treat Esc
+// as "navigate back to the home screen".
 func (m Model) InForm() bool {
 	return m.mode != modeBrowse
 }
@@ -258,8 +263,8 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 		switch m.mode {
 		case modeAdd:
 			return m.updateAddForm(msg)
-		case modeRemove:
-			return m.updateRemoveConfirm(msg)
+		case modeSell:
+			return m.updateSellForm(msg)
 		case modeChart:
 			return m.updateChartOverlay(msg)
 		case modeNewsDetail:
@@ -381,7 +386,10 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (Model, tea.Cmd) {
 
 	case "d":
 		if len(m.Holdings) > 0 {
-			m.mode = modeRemove
+			m.mode = modeSell
+			form, cmd := newSellForm()
+			m.sellForm = form
+			return m, cmd
 		}
 		return m, nil
 
@@ -451,7 +459,7 @@ func (m Model) updateAddForm(msg tea.KeyMsg) (Model, tea.Cmd) {
 	if submitted {
 		h, ok := m.form.validate()
 		if ok {
-			m.Holdings = append(m.Holdings, h)
+			m.Holdings, m.notice = mergeOrAppendHolding(m.Holdings, h)
 			m.savePortfolio()
 			m.mode = modeBrowse
 			return m.RefreshMarketData()
@@ -460,25 +468,67 @@ func (m Model) updateAddForm(msg tea.KeyMsg) (Model, tea.Cmd) {
 	return m, cmd
 }
 
-func (m Model) updateRemoveConfirm(msg tea.KeyMsg) (Model, tea.Cmd) {
-	switch msg.String() {
-	case "escape", "esc", "n":
+// mergeOrAppendHolding adds h to holdings: an existing position with the
+// same symbol is merged using a weighted average cost, otherwise h is
+// appended. It returns the notice text describing a merge (empty for a new
+// position).
+func mergeOrAppendHolding(holdings []models.Holding, h models.Holding) ([]models.Holding, string) {
+	for i := range holdings {
+		if !strings.EqualFold(strings.TrimSpace(holdings[i].Symbol), strings.TrimSpace(h.Symbol)) {
+			continue
+		}
+		old := holdings[i]
+		total := old.Shares + h.Shares
+		newAvg := (old.Shares*old.AvgPrice + h.Shares*h.AvgPrice) / total
+		holdings[i].Shares = total
+		holdings[i].AvgPrice = newAvg
+		cur := h.Currency
+		if cur == "" {
+			cur = old.Currency
+		}
+		return holdings, fmt.Sprintf("Merged %s: %.2f → %.2f shares, avg %s → %s",
+			old.Symbol, old.Shares, total, formatMoney(old.AvgPrice, cur), formatMoney(newAvg, cur))
+	}
+	return append(holdings, h), ""
+}
+
+func (m Model) updateSellForm(msg tea.KeyMsg) (Model, tea.Cmd) {
+	var cmd tea.Cmd
+	var sold float64
+	var submitted, cancelled bool
+	m.sellForm, cmd, sold, submitted, cancelled = m.sellForm.Update(msg)
+
+	if cancelled {
 		m.mode = modeBrowse
 		return m, nil
-	case "enter", "y":
+	}
+	if submitted {
 		if m.selectedIdx >= 0 && m.selectedIdx < len(m.Holdings) {
-			removed := m.Holdings[m.selectedIdx].Symbol
-			m.Holdings = append(m.Holdings[:m.selectedIdx], m.Holdings[m.selectedIdx+1:]...)
-			delete(m.quotes, removed)
-			if m.selectedIdx >= len(m.Holdings) && m.selectedIdx > 0 {
-				m.selectedIdx--
+			pos := &m.Holdings[m.selectedIdx]
+			if sold == 0 || sold >= pos.Shares {
+				removed := pos.Symbol
+				removedShares := pos.Shares
+				m.Holdings = append(m.Holdings[:m.selectedIdx], m.Holdings[m.selectedIdx+1:]...)
+				delete(m.quotes, removed)
+				if m.selectedIdx >= len(m.Holdings) && m.selectedIdx > 0 {
+					m.selectedIdx--
+				}
+				m.notice = fmt.Sprintf("Sold all %.2f %s — position removed", removedShares, removed)
+			} else {
+				cur := pos.Currency
+				if cur == "" {
+					cur = detectCurrency(pos.Symbol)
+				}
+				pos.Shares -= sold
+				m.notice = fmt.Sprintf("Sold %.2f %s — %.2f shares remain @ avg %s",
+					sold, pos.Symbol, pos.Shares, formatMoney(pos.AvgPrice, cur))
 			}
 			m.savePortfolio()
 		}
 		m.mode = modeBrowse
-		return m, nil
+		return m.RefreshMarketData()
 	}
-	return m, nil
+	return m, cmd
 }
 
 func (m Model) updateChartOverlay(msg tea.KeyMsg) (Model, tea.Cmd) {
@@ -541,7 +591,7 @@ func (m Model) helpView() string {
 		{"↑↓ / jk", "Select holding"},
 		{"↵", "Chart (selected holding)"},
 		{"n", "News detail (selected)"},
-		{"a / d", "Add / remove position"},
+		{"a / d", "Add / sell position"},
 		{"s / S", "Cycle sort / direction"},
 		{"← →", "Browse market news"},
 		{"r", "Refresh data"},
@@ -697,8 +747,8 @@ func (m Model) View() string {
 	switch m.mode {
 	case modeAdd:
 		return m.addFormView()
-	case modeRemove:
-		return m.removeConfirmView()
+	case modeSell:
+		return m.sellFormView()
 	case modeChart:
 		return m.chartOverlayView()
 	case modeNewsDetail:
@@ -750,7 +800,7 @@ func (m Model) mainView() string {
 	}
 
 	footer := lipgloss.NewStyle().Foreground(theme.ColorMuted).
-		Render("  a add  d remove  ↵ chart  n news  ? help  r refresh  ↑↓ select  ← → news  Esc back")
+		Render("  a add  d sell  ↵ chart  n news  ? help  r refresh  ↑↓ select  ← → news  Esc back")
 
 	var alerts []string
 	if m.SaveErr != nil {
@@ -760,6 +810,9 @@ func (m Model) mainView() string {
 	if m.rateLimited {
 		alerts = append(alerts, lipgloss.NewStyle().Foreground(theme.ColorWarning).Bold(true).
 			Render(fmt.Sprintf("⚠ Yahoo Finance rate limit — quotes retry in %s", m.rateLimitRetry.Round(time.Second))))
+	}
+	if m.notice != "" {
+		alerts = append(alerts, lipgloss.NewStyle().Foreground(theme.Current().Accent).Render(m.notice))
 	}
 	if len(alerts) > 0 {
 		body = lipgloss.JoinVertical(lipgloss.Left, body, "", lipgloss.JoinVertical(lipgloss.Left, alerts...))
@@ -828,19 +881,39 @@ func (m Model) addFormView() string {
 		lipgloss.WithWhitespaceForeground(theme.ColorBg))
 }
 
-func (m Model) removeConfirmView() string {
-	sym := ""
+func (m Model) sellFormView() string {
+	var sym, position string
 	if m.selectedIdx >= 0 && m.selectedIdx < len(m.Holdings) {
-		sym = m.Holdings[m.selectedIdx].Symbol
+		h := m.Holdings[m.selectedIdx]
+		sym = h.Symbol
+		cur := h.Currency
+		if cur == "" {
+			cur = detectCurrency(h.Symbol)
+		}
+		position = fmt.Sprintf("Current: %.2f shares @ avg %s", h.Shares, formatMoney(h.AvgPrice, cur))
+	}
+
+	labelStyle := lipgloss.NewStyle().Foreground(theme.ColorMuted).Width(11)
+	row := func(label string, content string) string {
+		return labelStyle.Render(label) + content
 	}
 
 	content := lipgloss.JoinVertical(lipgloss.Left,
-		lipgloss.NewStyle().Foreground(theme.ColorRed).Bold(true).Render("Remove Position"),
+		lipgloss.NewStyle().Foreground(theme.ColorRed).Bold(true).Render("Sell "+sym),
 		"",
-		lipgloss.NewStyle().Foreground(theme.ColorText).Render("Remove "+sym+" from portfolio?"),
+		lipgloss.NewStyle().Foreground(theme.ColorMuted).Render(position),
 		"",
-		lipgloss.NewStyle().Foreground(theme.ColorMuted).Render("  y (yes)  n (no)  Esc cancel"),
+		row("Shares", m.sellForm.input.View()),
 	)
+
+	if m.sellForm.errMsg != "" {
+		content = lipgloss.JoinVertical(lipgloss.Left, content, "",
+			lipgloss.NewStyle().Foreground(theme.ColorRed).Render(m.sellForm.errMsg))
+	}
+
+	help := lipgloss.NewStyle().Foreground(theme.ColorMuted).
+		Render("Enter sell · blank = sell all · Esc cancel")
+	content = lipgloss.JoinVertical(lipgloss.Left, content, "", help)
 
 	box := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
