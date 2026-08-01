@@ -10,7 +10,6 @@ import (
 
 func main() {
 	model := app.New()
-	defer model.Close()
 
 	p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion())
 	if _, err := p.Run(); err != nil {

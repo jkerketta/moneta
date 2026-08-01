@@ -150,5 +150,3 @@ func (m *AppModel) savePortfolio() {
 	}
 	m.portfolio.SaveErr = nil
 }
-
-func (m *AppModel) Close() {}

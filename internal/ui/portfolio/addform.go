@@ -2,6 +2,7 @@ package portfolio
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -167,14 +168,14 @@ func (f *addForm) validate() (models.Holding, bool) {
 	}
 
 	shares, err := strconv.ParseFloat(strings.TrimSpace(f.inputs[fieldShares].Value()), 64)
-	if err != nil || shares <= 0 {
-		f.errMsg = "Shares must be a positive number"
+	if err != nil || math.IsNaN(shares) || math.IsInf(shares, 0) || shares <= 0 || shares > maxShares {
+		f.errMsg = fmt.Sprintf("Shares must be between 0 and %d", maxShares)
 		return models.Holding{}, false
 	}
 
 	price, err := strconv.ParseFloat(strings.TrimSpace(f.inputs[fieldPrice].Value()), 64)
-	if err != nil || price <= 0 {
-		f.errMsg = "Avg price must be a positive number"
+	if err != nil || math.IsNaN(price) || math.IsInf(price, 0) || price <= 0 || price > maxPrice {
+		f.errMsg = fmt.Sprintf("Avg price must be between 0 and %d", maxPrice)
 		return models.Holding{}, false
 	}
 

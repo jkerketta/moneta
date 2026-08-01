@@ -378,6 +378,9 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (Model, tea.Cmd) {
 	case "escape", "esc":
 		return m, nil // parent app handles navigating back home
 
+	case "q", "ctrl+c":
+		return m, tea.Quit
+
 	case "a":
 		form, cmd := newAddForm()
 		m.mode = modeAdd
@@ -597,7 +600,7 @@ func (m Model) helpView() string {
 		{"r", "Refresh data"},
 		{"?", "Toggle help"},
 		{"Esc", "Back / close"},
-		{"q", "Quit (from home)"},
+		{"q", "Quit"},
 	}
 
 	var rows []string
