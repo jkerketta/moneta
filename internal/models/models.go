@@ -52,11 +52,3 @@ type Candle struct {
 	Close     float64
 	Volume    float64
 }
-
-// AppConfig holds the complete run configuration.
-type AppConfig struct {
-	Symbols         []string      `mapstructure:"symbols"`
-	RefreshInterval time.Duration `mapstructure:"refresh_interval"`
-	Provider        string        `mapstructure:"provider"`
-	DefaultRange    string        `mapstructure:"default_range"`
-}
