@@ -136,3 +136,38 @@ func TestSellFormRejectsInvalid(t *testing.T) {
 		t.Errorf("holdings len = %d, want 1 (unchanged)", len(updated.Holdings))
 	}
 }
+
+func TestPositionsTableShowsSharesColumn(t *testing.T) {
+	m := newTestModel()
+	m.Holdings = []models.Holding{
+		{Symbol: "AAPL", Shares: 12.5, AvgPrice: 100, Currency: "USD"},
+		{Symbol: "MSFT", Shares: 40, AvgPrice: 300, Currency: "USD"},
+	}
+	m.quotes = map[string]models.Quote{
+		"AAPL": {Symbol: "AAPL", Price: 110, ChangePct: 3},
+		"MSFT": {Symbol: "MSFT", Price: 320, ChangePct: -1},
+	}
+	m.Width, m.Height = 120, 40
+
+	rows, _ := m.computePositions()
+	if len(rows) != 2 {
+		t.Fatalf("rows len = %d, want 2", len(rows))
+	}
+	if rows[0].shares != 12.5 || rows[1].shares != 40 {
+		t.Errorf("shares not populated: %+v", rows)
+	}
+
+	view := m.positionsTableView(rows)
+	if !strings.Contains(view, "SHARES") {
+		t.Errorf("table header missing SHARES column:\n%s", view)
+	}
+	if !strings.Contains(view, "SYMBOL") {
+		t.Errorf("table header missing SYMBOL column:\n%s", view)
+	}
+	if !strings.Contains(view, "12.50") {
+		t.Errorf("table missing AAPL share count 12.50:\n%s", view)
+	}
+	if !strings.Contains(view, "40.00") {
+		t.Errorf("table missing MSFT share count 40.00:\n%s", view)
+	}
+}

@@ -643,6 +643,7 @@ func (m *Model) savePortfolio() {
 // positionRow is one holding's derived, display-ready metrics.
 type positionRow struct {
 	symbol   string
+	shares   float64
 	price    float64
 	hasQuote bool
 	value    float64
@@ -676,6 +677,7 @@ func (m Model) computePositions() (rows []positionRow, totalValue float64) {
 
 		rows = append(rows, positionRow{
 			symbol:   h.Symbol,
+			shares:   h.Shares,
 			price:    price,
 			hasQuote: hasQuote,
 			value:    value,
@@ -707,7 +709,7 @@ func (m Model) positionsTableView(rows []positionRow) string {
 	}
 
 	header := lipgloss.NewStyle().Foreground(theme.ColorMuted).
-		Render(fmt.Sprintf("  %-8s %12s %14s %8s %9s", "SYMBOL", "PRICE", "VALUE", "WEIGHT", "P/L"))
+		Render(fmt.Sprintf("  %-8s %10s %12s %14s %8s %9s", "SYMBOL", "SHARES", "PRICE", "VALUE", "WEIGHT", "P/L"))
 
 	lines := []string{header}
 	for i, row := range rows {
@@ -722,6 +724,7 @@ func (m Model) positionsTableView(rows []positionRow) string {
 		if !row.hasQuote {
 			priceColor = theme.ColorMuted
 		}
+		sharesStr := lipgloss.NewStyle().Foreground(theme.ColorText).Render(fmt.Sprintf("%10.2f", row.shares))
 		priceStr := lipgloss.NewStyle().Foreground(priceColor).Render(fmt.Sprintf("%12s", formatMoney(row.price, row.currency)))
 		valueStr := lipgloss.NewStyle().Foreground(theme.ColorText).Render(fmt.Sprintf("%14s", formatMoney(row.value, row.currency)))
 		weightStr := lipgloss.NewStyle().Foreground(theme.ColorMuted).Render(fmt.Sprintf("%7.1f%%", row.weight))
@@ -741,7 +744,7 @@ func (m Model) positionsTableView(rows []positionRow) string {
 		}
 
 		sym := symStyle.Render(fmt.Sprintf("%-8s", truncate(row.symbol, 8)))
-		lines = append(lines, fmt.Sprintf("%s%s %s %s %s %s", marker, sym, priceStr, valueStr, weightStr, plStr))
+		lines = append(lines, fmt.Sprintf("%s%s %s %s %s %s %s", marker, sym, sharesStr, priceStr, valueStr, weightStr, plStr))
 	}
 	return lipgloss.JoinVertical(lipgloss.Left, lines...)
 }
@@ -781,11 +784,11 @@ func (m Model) mainView() string {
 	bodyH := max(m.Height-2, 10)
 	rows, totalValue := m.computePositions()
 
-	// The positions table needs roughly 53 content columns; below that a
+	// The positions table needs roughly 68 content columns; below that a
 	// side-by-side layout would squeeze both panes into an unreadable,
 	// wrapping mess. Stack the insights window below the allocation pane
 	// instead once the terminal gets too narrow for two comfortable columns.
-	const minLeftW, minRightW = 62, 38
+	const minLeftW, minRightW = 70, 38
 
 	var body string
 	if m.Width >= minLeftW+minRightW+3 {
